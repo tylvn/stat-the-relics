@@ -19,6 +19,29 @@ namespace StatTheRelics.RelicStats {
             public bool RawDisplay { get; set; }
         }
 
+        // Only the small provenance fields are needed outside of an applied
+        // snapshot. Keeping the full Counters/TextStats dictionaries here would
+        // retain a second copy of the entire run for the lifetime of the run.
+        sealed class SnapshotMetadata {
+            public string ModVersion { get; set; } = string.Empty;
+            public string GameVersion { get; set; } = string.Empty;
+            public string GameBuild { get; set; } = string.Empty;
+            public string Note { get; set; } = string.Empty;
+            public bool StatsUnavailable { get; set; }
+            public bool RawDisplay { get; set; }
+
+            public static SnapshotMetadata From(SnapshotEnvelope env) {
+                return new SnapshotMetadata {
+                    ModVersion = env.ModVersion,
+                    GameVersion = env.GameVersion,
+                    GameBuild = env.GameBuild,
+                    Note = env.Note,
+                    StatsUnavailable = env.StatsUnavailable,
+                    RawDisplay = env.RawDisplay
+                };
+            }
+        }
+
         static readonly JsonSerializerOptions jsonOptions = new() { WriteIndented = false };
         static readonly string currentModVersion = GetCurrentModVersion();
         static readonly string currentGameVersion = GetCurrentGameVersion();
@@ -26,8 +49,8 @@ namespace StatTheRelics.RelicStats {
 
         static SnapshotEnvelope? pendingRunSnapshot; // staged after load, applied when run initializes
         static SnapshotEnvelope? pendingHistorySnapshot; // staged after history load, shown in UI
-        static SnapshotEnvelope? suspendedRunSnapshot; // active run snapshot saved while viewing history
-        static SnapshotEnvelope? activeRunMetadata; // preserves the provenance of an archived current-run snapshot
+        static SnapshotMetadata? suspendedRunSnapshot; // metadata captured while viewing history
+        static SnapshotMetadata? activeRunMetadata; // preserves the provenance of an archived current-run snapshot
         static volatile bool historyViewActive;
 
         public static void SaveSnapshot(string basePath, object? saveStore = null) {
@@ -44,15 +67,20 @@ namespace StatTheRelics.RelicStats {
                     Note = archived?.Note ?? string.Empty,
                     RawDisplay = archived?.RawDisplay == true
                 };
-                var json = JsonSerializer.Serialize(envelope, jsonOptions);
                 var path = SidecarPath(basePath);
 
-                if (TryWriteWithSaveStore(saveStore, path, json)) return;
+                if (saveStore is ISaveStore) {
+                    try {
+                        var json = JsonSerializer.Serialize(envelope, jsonOptions);
+                        if (TryWriteWithSaveStore(saveStore, path, json)) return;
+                    } catch { }
+                }
 
                 var physicalPath = PhysicalSidecarPath(basePath);
                 var dir = Path.GetDirectoryName(physicalPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(physicalPath, json);
+                using var stream = File.Create(physicalPath);
+                JsonSerializer.Serialize(stream, envelope, jsonOptions);
             } catch (Exception ex) {
                 ModLog.Info($"RelicStatsPersistence: failed to save sidecar for {basePath} - {ex.Message}");
             }
@@ -103,12 +131,12 @@ namespace StatTheRelics.RelicStats {
                     return;
                 }
                 if (RelicTracker.IsRunActive && suspendedRunSnapshot == null) {
-                    suspendedRunSnapshot = new SnapshotEnvelope {
+                    // Live data stays in RelicTracker.dataByType while history is
+                    // shown; only the display metadata needs to be suspended.
+                    suspendedRunSnapshot = new SnapshotMetadata {
                         ModVersion = activeRunMetadata?.ModVersion ?? currentModVersion,
                         GameVersion = activeRunMetadata?.GameVersion ?? currentGameVersion,
                         GameBuild = activeRunMetadata?.GameBuild ?? currentGameBuild,
-                        Counters = RelicTracker.ExportSnapshot(),
-                        TextStats = RelicTracker.ExportTextSnapshot(),
                         Note = RelicTracker.CurrentBannerNote,
                         StatsUnavailable = RelicTracker.CurrentStatsUnavailable,
                         RawDisplay = RelicTracker.RawDisplayMode
@@ -154,7 +182,7 @@ namespace StatTheRelics.RelicStats {
                 env?.StatsUnavailable == true,
                 env?.RawDisplay == true
             );
-            if (!historyMode) activeRunMetadata = env?.RawDisplay == true ? env : null;
+            if (!historyMode) activeRunMetadata = env?.RawDisplay == true ? SnapshotMetadata.From(env) : null;
         }
 
         static SnapshotEnvelope? LoadEnvelope(string basePath, string label, object? saveStore = null) {
@@ -172,8 +200,16 @@ namespace StatTheRelics.RelicStats {
                     var physicalExists = File.Exists(physicalPath);
                     ModLog.Info($"RelicStatsPersistence: physical fallback {label} path={physicalPath}, exists={physicalExists}");
                     if (!physicalExists) return null;
-                    json = File.ReadAllText(physicalPath);
-                    ModLog.Info($"RelicStatsPersistence: physical read {label} path={physicalPath}, length={json.Length}");
+
+                    // Deserialize directly from the file stream so the whole
+                    // snapshot does not have to live in memory twice (string +
+                    // object graph) while loading.
+                    using var stream = File.OpenRead(physicalPath);
+                    ModLog.Info($"RelicStatsPersistence: physical read {label} path={physicalPath}, length={stream.Length}");
+                    var physicalEnv = JsonSerializer.Deserialize<SnapshotEnvelope>(stream, jsonOptions);
+                    if (physicalEnv == null) return null;
+                    if (!IsCompatibleVersion(physicalEnv)) MarkAsArchivedSnapshot(physicalEnv);
+                    return physicalEnv;
                 }
 
                 if (string.IsNullOrWhiteSpace(json)) return null;

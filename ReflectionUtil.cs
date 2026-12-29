@@ -1,26 +1,91 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Reflection;
 using MegaCrit.Sts2.Core.Models;
 
 namespace StatTheRelics {
     public static class ReflectionUtil {
         const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        static readonly object[] EmptyArgs = Array.Empty<object>();
+        static readonly string[] LocStringMethodNames = { "GetFormattedText", "GetRawText" };
+
+        sealed class MemberAccessor {
+            public PropertyInfo? Property;
+            public FieldInfo? Field;
+        }
+
+        sealed class MethodAccessor {
+            public MethodInfo? Method;
+        }
+
+        sealed class IndexerAccessor {
+            public PropertyInfo? Property;
+            public MethodInfo? Method;
+        }
+
+        // Reflection lookups walk the type hierarchy and allocate binding
+        // metadata on every call. Cache the resolved members per (type, name);
+        // the set of game types is finite and lives for the whole process.
+        static readonly ConcurrentDictionary<(Type Type, string Name), MemberAccessor> memberCache = new();
+        static readonly ConcurrentDictionary<(Type Type, string Name), MethodAccessor> methodCache = new();
+        static readonly ConcurrentDictionary<Type, IndexerAccessor> indexerCache = new();
+
+        static MemberAccessor ResolveMember(Type type, string memberName) {
+            return memberCache.GetOrAdd((type, memberName), static key => {
+                var accessor = new MemberAccessor();
+                try {
+                    var current = key.Type;
+                    while (current != null) {
+                        var prop = current.GetProperty(key.Name, Flags);
+                        if (prop != null) {
+                            accessor.Property = prop;
+                            return accessor;
+                        }
+
+                        var field = current.GetField(key.Name, Flags);
+                        if (field != null) {
+                            accessor.Field = field;
+                            return accessor;
+                        }
+
+                        current = current.BaseType;
+                    }
+                } catch { }
+                return accessor;
+            });
+        }
+
+        static MethodInfo? ResolveMethod(Type type, string methodName) {
+            return methodCache.GetOrAdd((type, methodName), static key => {
+                try {
+                    return new MethodAccessor { Method = key.Type.GetMethod(key.Name, Flags, null, Type.EmptyTypes, null) };
+                } catch {
+                    return new MethodAccessor();
+                }
+            }).Method;
+        }
+
+        static IndexerAccessor ResolveIndexer(Type type) {
+            return indexerCache.GetOrAdd(type, static t => {
+                var accessor = new IndexerAccessor();
+                try {
+                    accessor.Property = t.GetProperty("Item", Flags, null, null, new[] { typeof(string) }, null);
+                    if (accessor.Property == null) {
+                        accessor.Method = t.GetMethod("get_Item", Flags, null, new[] { typeof(string) }, null);
+                    }
+                } catch { }
+                return accessor;
+            });
+        }
 
         public static object? GetMemberValue(object? instance, string memberName) {
             if (instance == null || string.IsNullOrWhiteSpace(memberName)) return null;
 
             try {
-                var type = instance.GetType();
-                while (type != null) {
-                    var prop = type.GetProperty(memberName, Flags);
-                    if (prop != null) return prop.GetValue(instance);
-
-                    var field = type.GetField(memberName, Flags);
-                    if (field != null) return field.GetValue(instance);
-
-                    type = type.BaseType;
-                }
+                var accessor = ResolveMember(instance.GetType(), memberName);
+                if (accessor.Property != null) return accessor.Property.GetValue(instance);
+                if (accessor.Field != null) return accessor.Field.GetValue(instance);
             } catch { }
 
             return null;
@@ -48,12 +113,10 @@ namespace StatTheRelics {
 
                 if (dynamicVars is IDictionary dict && dict.Contains(key)) return dict[key];
 
-                var type = dynamicVars.GetType();
-                var indexer = type.GetProperty("Item", Flags, null, null, new[] { typeof(string) }, null);
-                if (indexer != null) return indexer.GetValue(dynamicVars, new object[] { key });
-
-                var getItem = type.GetMethod("get_Item", Flags, null, new[] { typeof(string) }, null);
-                if (getItem != null) return getItem.Invoke(dynamicVars, new object[] { key });
+                var indexer = ResolveIndexer(dynamicVars.GetType());
+                var args = new object[] { key };
+                if (indexer.Property != null) return indexer.Property.GetValue(dynamicVars, args);
+                if (indexer.Method != null) return indexer.Method.Invoke(dynamicVars, args);
             } catch { }
 
             return null;
@@ -164,10 +227,10 @@ namespace StatTheRelics {
                 if (locString == null) return null;
 
                 var type = locString.GetType();
-                foreach (var methodName in new[] { "GetFormattedText", "GetRawText" }) {
+                foreach (var methodName in LocStringMethodNames) {
                     try {
-                        var method = type.GetMethod(methodName, Flags, null, Type.EmptyTypes, null);
-                        var value = method?.Invoke(locString, Array.Empty<object>());
+                        var method = ResolveMethod(type, methodName);
+                        var value = method?.Invoke(locString, EmptyArgs);
                         if (value is string methodText && !string.IsNullOrWhiteSpace(methodText)) return methodText;
                     } catch { }
                 }

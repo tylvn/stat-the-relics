@@ -13,7 +13,9 @@ public class HoverTipSetModelPatch {
             if (model == null) return;
 
             // If we already left history view (flag cleared) and are back in non-history context (run inactive, not on history stack), restore live snapshot.
-            if (!RelicStatsPersistence.HistoryViewActive && !RelicTracker.IsHistoryStack() && !RelicTracker.IsRunActive) {
+            // Check the cheap flags before IsHistoryStack(), which captures a
+            // stack trace; during an active run it must not run on every call.
+            if (!RelicStatsPersistence.HistoryViewActive && !RelicTracker.IsRunActive && !RelicTracker.IsHistoryStack()) {
                 RelicStatsPersistence.RestoreSuspendedRunSnapshotIfAny();
             }
         } catch (Exception ex) {
