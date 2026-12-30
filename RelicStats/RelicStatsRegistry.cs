@@ -6,8 +6,12 @@ using System.Reflection;
 
 namespace StatTheRelics.RelicStats {
     public static class RelicStatsRegistry {
-        static readonly ConcurrentDictionary<string, BaseRelicStats> registry = new();
-        static readonly ConcurrentDictionary<string, byte> implementationChanged = new();
+        static readonly ConcurrentDictionary<string, BaseRelicStats> registry = new(StringComparer.Ordinal);
+        static readonly ConcurrentDictionary<string, byte> implementationChanged = new(StringComparer.Ordinal);
+        // Generated definitions expose DefaultCounters as a new array on every
+        // access; cache one instance per relic type instead of reallocating it
+        // on every tooltip and save.
+        static readonly ConcurrentDictionary<string, IReadOnlyList<string>> defaultCountersCache = new(StringComparer.Ordinal);
         static readonly IReadOnlyList<string> defaultCounters = new [] { "Flashes" };
 
         public static void RegisterAllFromAssembly(Assembly asm) {
@@ -28,9 +32,12 @@ namespace StatTheRelics.RelicStats {
         }
 
         public static IReadOnlyList<string> GetDefaultCounters(string? typeName) {
+            if (typeName == null) return defaultCounters;
             if (IsImplementationChanged(typeName)) return defaultCounters;
-            if (typeName != null && registry.TryGetValue(typeName, out var def)) return def.DefaultCounters;
-            return defaultCounters;
+            if (defaultCountersCache.TryGetValue(typeName, out var cached)) return cached;
+            if (!registry.TryGetValue(typeName, out var def)) return defaultCounters;
+            var resolved = def.DefaultCounters ?? defaultCounters;
+            return defaultCountersCache.GetOrAdd(typeName, resolved);
         }
 
         public static void MarkImplementationChanged(string typeName) {

@@ -19,13 +19,36 @@ namespace StatTheRelics.RelicStats {
             public bool RawDisplay { get; set; }
         }
 
+        // Only the small provenance fields are needed outside of an applied
+        // snapshot. Keeping the full Counters/TextStats dictionaries here would
+        // retain a second copy of the entire run for the lifetime of the run.
+        sealed class SnapshotMetadata {
+            public string ModVersion { get; set; } = string.Empty;
+            public string GameVersion { get; set; } = string.Empty;
+            public string GameBuild { get; set; } = string.Empty;
+            public string Note { get; set; } = string.Empty;
+            public bool StatsUnavailable { get; set; }
+            public bool RawDisplay { get; set; }
+
+            public static SnapshotMetadata From(SnapshotEnvelope env) {
+                return new SnapshotMetadata {
+                    ModVersion = env.ModVersion,
+                    GameVersion = env.GameVersion,
+                    GameBuild = env.GameBuild,
+                    Note = env.Note,
+                    StatsUnavailable = env.StatsUnavailable,
+                    RawDisplay = env.RawDisplay
+                };
+            }
+        }
+
         static readonly JsonSerializerOptions jsonOptions = new() { WriteIndented = false };
         static readonly string currentModVersion = GetCurrentModVersion();
         static readonly string currentGameVersion = GetCurrentGameVersion();
         static readonly string currentGameBuild = GetCurrentGameBuild();
 
         static SnapshotEnvelope? pendingRunSnapshot; // staged after load, applied when run initializes
-        static SnapshotEnvelope? activeRunMetadata; // preserves the provenance of an archived current-run snapshot
+        static SnapshotMetadata? activeRunMetadata; // preserves the provenance of an archived current-run snapshot
 
         public static void SaveSnapshot(string basePath, object? saveStore = null) {
             try {
@@ -41,15 +64,20 @@ namespace StatTheRelics.RelicStats {
                     Note = archived?.Note ?? string.Empty,
                     RawDisplay = archived?.RawDisplay == true
                 };
-                var json = JsonSerializer.Serialize(envelope, jsonOptions);
                 var path = SidecarPath(basePath);
 
-                if (TryWriteWithSaveStore(saveStore, path, json)) return;
+                if (saveStore is ISaveStore) {
+                    try {
+                        var json = JsonSerializer.Serialize(envelope, jsonOptions);
+                        if (TryWriteWithSaveStore(saveStore, path, json)) return;
+                    } catch { }
+                }
 
                 var physicalPath = PhysicalSidecarPath(basePath);
                 var dir = Path.GetDirectoryName(physicalPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(physicalPath, json);
+                using var stream = File.Create(physicalPath);
+                JsonSerializer.Serialize(stream, envelope, jsonOptions);
             } catch (Exception ex) {
                 ModLog.Info($"RelicStatsPersistence: failed to save sidecar for {basePath} - {ex.Message}");
             }
@@ -63,7 +91,7 @@ namespace StatTheRelics.RelicStats {
             if (pendingRunSnapshot is not { } env) return;
             pendingRunSnapshot = null;
             RelicTracker.LoadRunSnapshot(env);
-            activeRunMetadata = env.RawDisplay ? env : null;
+            activeRunMetadata = env.RawDisplay ? SnapshotMetadata.From(env) : null;
         }
 
         internal static SnapshotEnvelope? LoadHistorySnapshot(string basePath, ISaveStore? saveStore) =>
@@ -86,8 +114,16 @@ namespace StatTheRelics.RelicStats {
                     var physicalExists = File.Exists(physicalPath);
                     ModLog.Info($"RelicStatsPersistence: physical fallback {label} path={physicalPath}, exists={physicalExists}");
                     if (!physicalExists) return null;
-                    json = File.ReadAllText(physicalPath);
-                    ModLog.Info($"RelicStatsPersistence: physical read {label} path={physicalPath}, length={json.Length}");
+
+                    // Deserialize directly from the file stream so the whole
+                    // snapshot does not have to live in memory twice (string +
+                    // object graph) while loading.
+                    using var stream = File.OpenRead(physicalPath);
+                    ModLog.Info($"RelicStatsPersistence: physical read {label} path={physicalPath}, length={stream.Length}");
+                    var physicalEnv = JsonSerializer.Deserialize<SnapshotEnvelope>(stream, jsonOptions);
+                    if (physicalEnv == null) return null;
+                    if (!IsCompatibleVersion(physicalEnv)) MarkAsArchivedSnapshot(physicalEnv);
+                    return physicalEnv;
                 }
 
                 if (string.IsNullOrWhiteSpace(json)) return null;

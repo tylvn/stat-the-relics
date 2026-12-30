@@ -18,9 +18,19 @@ internal static class Localization {
     const string VersionMismatchSuffix = ". No relic stats are available for this save.";
 
     static readonly object sync = new();
+    static readonly JsonSerializerOptions translationJsonOptions = new() {
+        AllowTrailingCommas = true,
+        ReadCommentHandling = JsonCommentHandling.Skip
+    };
     static IReadOnlyDictionary<string, string> translations = new Dictionary<string, string>(StringComparer.Ordinal);
     static string localizationDirectory = string.Empty;
     static volatile string activeLanguageCode = string.Empty;
+    sealed class LanguageCache {
+        public readonly string Raw;
+        public readonly string Normalized;
+        public LanguageCache(string raw, string normalized) { Raw = raw; Normalized = normalized; }
+    }
+    static volatile LanguageCache languageCache = new("\0", DefaultLanguageCode);
 
     public static void Load() {
         var assemblyDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
@@ -69,11 +79,23 @@ internal static class Localization {
     }
 
     static string GetCurrentLanguageCode() {
+        string? raw;
         try {
-            return NormalizeLanguageCode(LocManager.Instance?.Language);
+            raw = LocManager.Instance?.Language;
         } catch {
-            return DefaultLanguageCode;
+            raw = null;
         }
+
+        // Get() is called several times per tooltip; only rebuild the
+        // normalized code (LINQ + array + string allocations) when the
+        // game's language string actually changes.
+        var rawKey = raw ?? string.Empty;
+        var cache = languageCache;
+        if (string.Equals(rawKey, cache.Raw, StringComparison.Ordinal)) return cache.Normalized;
+
+        var normalized = NormalizeLanguageCode(rawKey);
+        languageCache = new LanguageCache(rawKey, normalized);
+        return normalized;
     }
 
     static string NormalizeLanguageCode(string? languageCode) {
@@ -127,11 +149,7 @@ internal static class Localization {
         if (!File.Exists(path)) return false;
 
         try {
-            var options = new JsonSerializerOptions {
-                AllowTrailingCommas = true,
-                ReadCommentHandling = JsonCommentHandling.Skip
-            };
-            var loaded = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path), options)
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path), translationJsonOptions)
                 ?? new Dictionary<string, string>();
             loadedTranslations = loaded
                 .Where(pair => !string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value))

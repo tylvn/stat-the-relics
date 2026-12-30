@@ -1,8 +1,10 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
 using System.Threading;
@@ -14,10 +16,59 @@ using StatTheRelics;
 public static class RelicTracker {
     public class RelicData {
         public readonly ConcurrentDictionary<string,int> Counters = new();
-        public readonly ConcurrentDictionary<string,string> TextStats = new();
+        ConcurrentDictionary<string,string>? textStats;
+
+        // Most relics never record text stats, so only allocate that dictionary
+        // when a value is actually written.
+        public ConcurrentDictionary<string,string> TextStats =>
+            LazyInitializer.EnsureInitialized(ref textStats);
+
+        internal ConcurrentDictionary<string,string>? TextStatsOrNull => Volatile.Read(ref textStats);
+        internal bool HasTextStats => TextStatsOrNull?.IsEmpty == false;
     }
 
-    static ConcurrentDictionary<string, RelicData> dataByType = new();
+    static ConcurrentDictionary<string, RelicData> dataByType = new(StringComparer.Ordinal);
+
+    // A small view that formats stored text values on demand instead of
+    // copying and formatting every entry into a fresh dictionary on each tooltip.
+    sealed class FormattedTextStatsView : IReadOnlyDictionary<string,string> {
+        readonly IReadOnlyDictionary<string,string> inner;
+
+        public FormattedTextStatsView(IReadOnlyDictionary<string,string> inner) {
+            this.inner = inner;
+        }
+
+        public string this[string key] => FormatStoredTextValue(inner[key]);
+        public IEnumerable<string> Keys => inner.Keys;
+        public int Count => inner.Count;
+
+        public IEnumerable<string> Values {
+            get {
+                foreach (var value in inner.Values) yield return FormatStoredTextValue(value);
+            }
+        }
+
+        public bool ContainsKey(string key) => inner.ContainsKey(key);
+
+        public bool TryGetValue(string key, out string value) {
+            if (inner.TryGetValue(key, out var stored)) {
+                value = FormatStoredTextValue(stored);
+                return true;
+            }
+            value = string.Empty;
+            return false;
+        }
+
+        public IEnumerator<KeyValuePair<string,string>> GetEnumerator() {
+            foreach (var pair in inner) {
+                yield return new KeyValuePair<string,string>(pair.Key, FormatStoredTextValue(pair.Value));
+            }
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    static readonly ConditionalWeakTable<object, ConcurrentDictionary<string,string>> instanceKeyCache = new();
     static volatile bool runActive;
     static int runSessionId;
     static string bannerNote = string.Empty;
@@ -39,30 +90,37 @@ public static class RelicTracker {
         if (typeKey == null) return null;
         var instanceKey = GetInstanceKey(relic, ownerOverride);
         if (instanceKey == null) return null;
-        return dataByType.GetOrAdd(instanceKey, _ => {
-            var rd = new RelicData();
-            var defaults = RelicStatsRegistry.GetDefaultCounters(typeKey);
-            if (!string.Equals(instanceKey, typeKey, StringComparison.Ordinal)
-                && dataByType.TryGetValue(typeKey, out var legacy)) {
-                foreach (var counter in legacy.Counters) {
-                    // Do not migrate the old generic Flash counter into a
-                    // relic whose current definition tracks different stats.
-                    if (string.Equals(counter.Key, "Flashes", StringComparison.OrdinalIgnoreCase)
-                        && (defaults == null || !defaults.Any(key => string.Equals(key, "Flashes", StringComparison.OrdinalIgnoreCase)))) {
-                        continue;
-                    }
-                    rd.Counters[counter.Key] = counter.Value;
-                }
-                foreach (var textStat in legacy.TextStats) rd.TextStats[textStat.Key] = textStat.Value;
-            }
+        var store = dataByType;
+        if (store.TryGetValue(instanceKey, out var existing)) return existing;
+        return store.GetOrAdd(instanceKey, _ => CreateRelicData(store, typeKey, instanceKey));
+    }
 
-            if (defaults != null) {
-                foreach (var key in defaults) {
-                    if (!string.IsNullOrWhiteSpace(key)) rd.Counters.TryAdd(key, 0);
+    static RelicData CreateRelicData(ConcurrentDictionary<string, RelicData> store, string typeKey, string instanceKey) {
+        var rd = new RelicData();
+        var defaults = RelicStatsRegistry.GetDefaultCounters(typeKey);
+        if (!string.Equals(instanceKey, typeKey, StringComparison.Ordinal)
+            && store.TryGetValue(typeKey, out var legacy)) {
+            foreach (var counter in legacy.Counters) {
+                // Do not migrate the old generic Flash counter into a
+                // relic whose current definition tracks different stats.
+                if (string.Equals(counter.Key, "Flashes", StringComparison.OrdinalIgnoreCase)
+                    && (defaults == null || !defaults.Any(key => string.Equals(key, "Flashes", StringComparison.OrdinalIgnoreCase)))) {
+                    continue;
                 }
+                rd.Counters[counter.Key] = counter.Value;
             }
-            return rd;
-        });
+            var legacyText = legacy.TextStatsOrNull;
+            if (legacyText != null) {
+                foreach (var textStat in legacyText) rd.TextStats[textStat.Key] = textStat.Value;
+            }
+        }
+
+        if (defaults != null) {
+            foreach (var key in defaults) {
+                if (!string.IsNullOrWhiteSpace(key)) rd.Counters.TryAdd(key, 0);
+            }
+        }
+        return rd;
     }
 
     public static void AddAmount(object relic, string key, int amount) {
@@ -112,7 +170,8 @@ public static class RelicTracker {
             if (string.IsNullOrWhiteSpace(key)) return null;
             var typeKey = GetTypeKey(relic);
             if (typeKey == null || !TryGetDataForRelic(dataByType, relic, typeKey, out var d) || d == null) return null;
-            return d.TextStats.TryGetValue(key, out var value) ? FormatStoredTextValue(value) : null;
+            var textStats = d.TextStatsOrNull;
+            return textStats != null && textStats.TryGetValue(key, out var value) ? FormatStoredTextValue(value) : null;
         } catch { return null; }
     }
 
@@ -121,7 +180,8 @@ public static class RelicTracker {
             if (relic == null || string.IsNullOrWhiteSpace(key)) return null;
             var typeKey = GetTypeKey(relic);
             if (typeKey == null || !TryGetDataForRelic(dataByType, relic, typeKey, out var d) || d == null) return null;
-            return d.TextStats.TryGetValue(key, out var value) ? value : null;
+            var textStats = d.TextStatsOrNull;
+            return textStats != null && textStats.TryGetValue(key, out var value) ? value : null;
         } catch { return null; }
     }
 
@@ -129,10 +189,9 @@ public static class RelicTracker {
         return RelicNameUtil.FormatStoredRelicList(DeckUtil.FormatStoredCardList(value));
     }
 
-    static Dictionary<string, string> FormatStoredTextStats(IReadOnlyDictionary<string, string> textStats) {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var pair in textStats) result[pair.Key] = FormatStoredTextValue(pair.Value);
-        return result;
+    static IReadOnlyDictionary<string,string> FormatStoredTextStats(IReadOnlyDictionary<string,string> textStats) {
+        if (textStats.Count == 0) return emptyTextStats;
+        return new FormattedTextStatsView(textStats);
     }
 
     public static int GetCounter(object? relic, string key) {
@@ -145,7 +204,7 @@ public static class RelicTracker {
     }
 
     public static void StartNewRunSession(string reason = "start") {
-        dataByType = new ConcurrentDictionary<string, RelicData>();
+        dataByType = new ConcurrentDictionary<string, RelicData>(StringComparer.Ordinal);
         Interlocked.Increment(ref runSessionId);
         runActive = true;
         bannerNote = string.Empty;
@@ -171,7 +230,7 @@ public static class RelicTracker {
             if (typeKey == null) return string.Empty;
 
             var data = GetOrCreate(relic);
-            return FormatTooltip(typeKey, data?.Counters, data?.TextStats, false, rawDisplayMode, bannerNote);
+            return FormatTooltip(typeKey, data?.Counters, data?.TextStatsOrNull, false, rawDisplayMode, bannerNote);
         } catch { return string.Empty; }
     }
 
@@ -273,7 +332,7 @@ public static class RelicTracker {
             var typeKey = GetTypeKey(relic);
             if (typeKey == null) return false;
             if (TryGetDataForRelic(dataByType, relic, typeKey, out var d) && d != null) {
-                return d.Counters.Count > 0 || d.TextStats.Count > 0;
+                return d.Counters.Count > 0 || d.HasTextStats;
             }
             return false;
         } catch { return false; }
@@ -297,7 +356,9 @@ public static class RelicTracker {
     public static Dictionary<string, Dictionary<string,string>> ExportTextSnapshot() {
         var result = new Dictionary<string, Dictionary<string, string>>();
         foreach (var kv in dataByType) {
-            result[kv.Key] = new Dictionary<string, string>(kv.Value.TextStats);
+            var textStats = kv.Value.TextStatsOrNull;
+            if (textStats == null || textStats.IsEmpty) continue;
+            result[kv.Key] = new Dictionary<string, string>(textStats);
         }
         return result;
     }
@@ -313,6 +374,7 @@ public static class RelicTracker {
         }
         if (snapshot.TextStats != null) {
             foreach (var (key, textStats) in snapshot.TextStats) {
+                if (textStats == null || textStats.Count == 0) continue;
                 var entry = data.GetOrAdd(key, _ => new RelicData());
                 foreach (var (name, value) in textStats) entry.TextStats[name] = value;
             }
@@ -391,7 +453,12 @@ public static class RelicTracker {
             var typeKey = GetTypeKey(relic);
             if (typeKey == null) return null;
             var owner = ownerOverride ?? (relic as RelicModel)?.Owner;
-            return owner == null ? typeKey : typeKey + ownerKeySeparator + owner.NetId;
+            if (owner == null) return typeKey;
+            if (!instanceKeyCache.TryGetValue(owner, out var perOwner)) {
+                var created = new ConcurrentDictionary<string,string>(StringComparer.Ordinal);
+                perOwner = instanceKeyCache.GetValue(owner, _ => created);
+            }
+            return perOwner.GetOrAdd(typeKey, tk => tk + ownerKeySeparator + owner.NetId);
         } catch {
             return GetTypeKey(relic);
         }
